@@ -394,27 +394,29 @@ std::optional<ada::url_pattern_init> URLPattern::URLPatternInit::FromJsObject(
   ada::url_pattern_init init{};
   Isolate* isolate = env->isolate();
   Local<Context> context = env->context();
+  // WebIDL converts dictionary members in lexicographical order.
+  // test/parallel/test-urlpattern.js observes this getter order.
   Local<String> names[] = {
-      env->protocol_string(),
-      env->username_string(),
-      env->password_string(),
-      env->hostname_string(),
-      env->port_string(),
-      env->pathname_string(),
-      env->search_string(),
-      env->hash_string(),
       env->base_url_string(),
+      env->hash_string(),
+      env->hostname_string(),
+      env->password_string(),
+      env->pathname_string(),
+      env->port_string(),
+      env->protocol_string(),
+      env->search_string(),
+      env->username_string(),
   };
   std::optional<std::string>* fields[] = {
-      &init.protocol,
-      &init.username,
-      &init.password,
-      &init.hostname,
-      &init.port,
-      &init.pathname,
-      &init.search,
-      &init.hash,
       &init.base_url,
+      &init.hash,
+      &init.hostname,
+      &init.password,
+      &init.pathname,
+      &init.port,
+      &init.protocol,
+      &init.search,
+      &init.username,
   };
   static_assert(arraysize(names) == arraysize(fields));
 
@@ -641,8 +643,7 @@ bool ParseURLPatternMatchArgs(Environment* env,
     if (args[1]->IsNull()) {
       out->base_url = std::string("null");
     } else if (args[1]->IsString()) {
-      out->base_url =
-          V8StringToStdString(env->isolate(), args[1].As<String>());
+      out->base_url = V8StringToStdString(env->isolate(), args[1].As<String>());
     } else {
       THROW_ERR_INVALID_ARG_TYPE(env, "baseURL must be a string");
       return false;
