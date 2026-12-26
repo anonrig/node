@@ -361,7 +361,7 @@ class Cache {
     const bytes = await bodyReadPromise.promise
 
     if (clonedResponse.body != null) {
-      clonedResponse.body.source = bytes
+      clonedResponse.body.source = Buffer.from(bytes)
     }
 
     // 19.1

@@ -2863,16 +2863,20 @@ var require_global = __commonJS({
 var require_encoding = __commonJS({
   "lib/encoding/index.js"(exports2, module2) {
     "use strict";
-    var textDecoder = new TextDecoder();
+    var { utf8Slice } = Buffer.prototype;
     function utf8DecodeBytes(buffer) {
-      if (buffer.length === 0) {
+      const length = buffer.length;
+      if (length === 0) {
         return "";
       }
-      if (buffer[0] === 239 && buffer[1] === 187 && buffer[2] === 191) {
-        buffer = buffer.subarray(3);
+      let start = 0;
+      if (length >= 3 && buffer[0] === 239 && buffer[1] === 187 && buffer[2] === 191) {
+        if (length === 3) {
+          return "";
+        }
+        start = 3;
       }
-      const output = textDecoder.decode(buffer);
-      return output;
+      return utf8Slice.call(buffer, start, length);
     }
     __name(utf8DecodeBytes, "utf8DecodeBytes");
     module2.exports = {
@@ -3317,6 +3321,7 @@ var require_webidl = __commonJS({
     var NULL = 7;
     var OBJECT = 8;
     var FunctionPrototypeSymbolHasInstance = Function.call.bind(Function.prototype[Symbol.hasInstance]);
+    var ArrayPrototypeSymbolIterator = Array.prototype[Symbol.iterator];
     var webidl = {
       converters: {},
       util: {},
@@ -3512,6 +3517,7 @@ var require_webidl = __commonJS({
       return typeof flags === "number" && (flags & attributes) === attributes;
     };
     webidl.sequenceConverter = function(converter) {
+      const isByteString = converter === webidl.converters.ByteString;
       return (V, prefix, argument, Iterable) => {
         if (webidl.util.Type(V) !== OBJECT) {
           throw webidl.errors.exception({
@@ -3519,7 +3525,25 @@ var require_webidl = __commonJS({
             message: `${argument} (${webidl.util.Stringify(V)}) is not iterable.`
           });
         }
-        const method = typeof Iterable === "function" ? Iterable() : V?.[Symbol.iterator]?.();
+        let iteratorFn;
+        if (Iterable === void 0) {
+          iteratorFn = V?.[Symbol.iterator];
+        } else if (typeof Iterable === "function") {
+          iteratorFn = Iterable;
+        }
+        if (Array.isArray(V) && !types.isProxy(V) && iteratorFn === ArrayPrototypeSymbolIterator) {
+          const seq2 = new Array(V.length);
+          let i = 0;
+          for (; i < V.length; ++i) {
+            const value = V[i];
+            seq2[i] = isByteString && typeof value !== "symbol" ? converter(value, prefix, "") : converter(value, prefix, `${argument}[${i}]`);
+          }
+          if (seq2.length !== i) {
+            seq2.length = i;
+          }
+          return seq2;
+        }
+        const method = typeof Iterable === "function" ? Iterable() : iteratorFn === void 0 || iteratorFn === null ? void 0 : Reflect.apply(iteratorFn, V, []);
         const seq = [];
         let index = 0;
         if (method === void 0 || typeof method.next !== "function") {
@@ -3548,8 +3572,19 @@ var require_webidl = __commonJS({
         }
         const result = {};
         if (!types.isProxy(O)) {
-          const keys2 = [...Object.getOwnPropertyNames(O), ...Object.getOwnPropertySymbols(O)];
-          for (const key of keys2) {
+          const names = Object.getOwnPropertyNames(O);
+          const symbols = Object.getOwnPropertySymbols(O);
+          const isByteStringKey = keyConverter === webidl.converters.ByteString;
+          const isByteStringVal = valueConverter === webidl.converters.ByteString;
+          for (let i = 0; i < names.length; ++i) {
+            const key = names[i];
+            const typedKey = isByteStringKey ? keyConverter(key, prefix, "") : keyConverter(key, prefix, `Key ${webidl.util.Stringify(key)} in ${argument}`);
+            const val = O[key];
+            const typedValue = isByteStringVal && typeof val !== "symbol" ? valueConverter(val, prefix, "") : valueConverter(val, prefix, `${argument}[${webidl.util.Stringify(key)}]`);
+            result[typedKey] = typedValue;
+          }
+          for (let i = 0; i < symbols.length; ++i) {
+            const key = symbols[i];
             const keyName = webidl.util.Stringify(key);
             const typedKey = keyConverter(key, prefix, `Key ${keyName} in ${argument}`);
             const typedValue = valueConverter(O[key], prefix, `${argument}[${keyName}]`);
@@ -3673,6 +3708,7 @@ var require_webidl = __commonJS({
       }
       return String(V);
     };
+    var nonByteStringRegex = /[^\x00-\xff]/;
     webidl.converters.ByteString = function(V, prefix, argument) {
       if (typeof V === "symbol") {
         throw webidl.errors.exception({
@@ -3680,12 +3716,14 @@ var require_webidl = __commonJS({
           message: `${argument} is a symbol, which cannot be converted to a ByteString.`
         });
       }
-      const x = String(V);
-      for (let index = 0; index < x.length; index++) {
-        if (x.charCodeAt(index) > 255) {
-          throw new TypeError(
-            `Cannot convert argument to a ByteString because the character at index ${index} has a value of ${x.charCodeAt(index)} which is greater than 255.`
-          );
+      const x = typeof V === "string" ? V : String(V);
+      if (nonByteStringRegex.test(x)) {
+        for (let index = 0; index < x.length; index++) {
+          if (x.charCodeAt(index) > 255) {
+            throw new TypeError(
+              `Cannot convert argument to a ByteString because the character at index ${index} has a value of ${x.charCodeAt(index)} which is greater than 255.`
+            );
+          }
         }
       }
       return x;
@@ -4417,20 +4455,39 @@ var require_util2 = __commonJS({
     __name(readableStreamClose, "readableStreamClose");
     async function readAllBytes(reader, successSteps, failureSteps) {
       try {
-        const bytes = [];
+        let bytes = null;
         let byteLength = 0;
+        let firstChunk = null;
         do {
           const { done, value: chunk } = await reader.read();
           if (done) {
-            successSteps(Buffer.concat(bytes, byteLength));
+            if (bytes !== null) {
+              successSteps(Buffer.concat(bytes, byteLength));
+            } else if (firstChunk !== null) {
+              successSteps(
+                Buffer.isBuffer(firstChunk) ? firstChunk : Buffer.from(firstChunk.buffer, firstChunk.byteOffset, firstChunk.byteLength)
+              );
+            } else {
+              successSteps(Buffer.allocUnsafe(0));
+            }
             return;
           }
           if (!isUint8Array(chunk)) {
             failureSteps(new TypeError("Received non-Uint8Array chunk"));
             return;
           }
-          bytes.push(chunk);
-          byteLength += chunk.length;
+          const chunkLength = chunk.length;
+          if (chunkLength === 0) {
+            continue;
+          }
+          if (firstChunk === null) {
+            firstChunk = chunk;
+          } else if (bytes === null) {
+            bytes = [firstChunk, chunk];
+          } else {
+            bytes.push(chunk);
+          }
+          byteLength += chunkLength;
         } while (true);
       } catch (e) {
         failureSteps(e);
@@ -12640,15 +12697,90 @@ var require_headers = __commonJS({
   "lib/web/fetch/headers.js"(exports2, module2) {
     "use strict";
     var { kConstruct } = require_symbols();
+    var { headerNameLowerCasedRecord } = require_constants();
     var { kEnumerableProperty, setHeader } = require_util();
-    var {
-      iteratorMixin,
-      isValidHeaderName,
-      isValidHeaderValue
-    } = require_util2();
+    var { iteratorMixin } = require_util2();
     var { webidl } = require_webidl();
     var assert = require("node:assert");
     var util = require("node:util");
+    var wellKnownHeaderNames = new Map(Object.entries(headerNameLowerCasedRecord));
+    var TOKEN_FLAGS = new Uint8Array(128);
+    TOKEN_FLAGS.fill(2);
+    for (const c of "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz") {
+      TOKEN_FLAGS[c.charCodeAt(0)] = 0;
+    }
+    for (let c = 65; c <= 90; ++c) {
+      TOKEN_FLAGS[c] = 1;
+    }
+    var nonByteStringRegex = /[^\x00-\xff]/;
+    var invalidHeaderValueRegex = /[\x00\n\r]/;
+    var invalidValueOrNonByteRegex = /[\x00\n\r\u0100-\uffff]/;
+    var ArrayPrototypeSymbolIterator = Array.prototype[Symbol.iterator];
+    function lowercaseValidHeaderName(name) {
+      const known = wellKnownHeaderNames.get(name);
+      if (known !== void 0) {
+        return known;
+      }
+      const len = name.length;
+      if (len === 0) {
+        return null;
+      }
+      let flags = 0;
+      for (let i = 0; i < len; ++i) {
+        const c = name.charCodeAt(i);
+        flags |= c < 128 ? TOKEN_FLAGS[c] : 2;
+      }
+      if (flags === 0) {
+        return name;
+      }
+      if (flags === 1) {
+        return name.toLowerCase();
+      }
+      return null;
+    }
+    __name(lowercaseValidHeaderName, "lowercaseValidHeaderName");
+    function convertAndLowercaseHeaderName(name, prefix) {
+      if (typeof name === "string") {
+        const known = wellKnownHeaderNames.get(name);
+        if (known !== void 0) {
+          return known;
+        }
+      } else {
+        name = webidl.converters.ByteString(name, prefix, "name");
+        const known = wellKnownHeaderNames.get(name);
+        if (known !== void 0) {
+          return known;
+        }
+      }
+      const len = name.length;
+      if (len === 0) {
+        throw webidl.errors.invalidArgument({
+          prefix,
+          value: name,
+          type: "header name"
+        });
+      }
+      let flags = 0;
+      for (let i = 0; i < len; ++i) {
+        const c = name.charCodeAt(i);
+        flags |= c < 128 ? TOKEN_FLAGS[c] : c > 255 ? 4 : 2;
+      }
+      if (flags === 0) {
+        return name;
+      }
+      if (flags === 1) {
+        return name.toLowerCase();
+      }
+      if ((flags & 4) !== 0) {
+        webidl.converters.ByteString(name, prefix, "name");
+      }
+      throw webidl.errors.invalidArgument({
+        prefix,
+        value: name,
+        type: "header name"
+      });
+    }
+    __name(convertAndLowercaseHeaderName, "convertAndLowercaseHeaderName");
     function isHTTPWhiteSpaceCharCode(code) {
       return code === 10 || code === 13 || code === 9 || code === 32;
     }
@@ -12689,13 +12821,14 @@ var require_headers = __commonJS({
     __name(fill, "fill");
     function appendHeader(headers, name, value) {
       value = headerValueNormalize(value);
-      if (!isValidHeaderName(name)) {
+      const lowercaseName = lowercaseValidHeaderName(name);
+      if (lowercaseName === null) {
         throw webidl.errors.invalidArgument({
           prefix: "Headers.append",
           value: name,
           type: "header name"
         });
-      } else if (!isValidHeaderValue(value)) {
+      } else if (invalidHeaderValueRegex.test(value)) {
         throw webidl.errors.invalidArgument({
           prefix: "Headers.append",
           value,
@@ -12705,9 +12838,73 @@ var require_headers = __commonJS({
       if (getHeadersGuard(headers) === "immutable") {
         throw new TypeError("immutable");
       }
-      return getHeadersList(headers).append(name, value, false);
+      return getHeadersList(headers).appendNormalized(name, lowercaseName, value);
     }
     __name(appendHeader, "appendHeader");
+    function mutateHeader(headers, name, value, isSet, prefix) {
+      let lowercaseName;
+      if (typeof name === "string") {
+        lowercaseName = wellKnownHeaderNames.get(name);
+        if (lowercaseName === void 0) {
+          const len = name.length;
+          if (len === 0) {
+            lowercaseName = null;
+          } else {
+            let flags = 0;
+            for (let i = 0; i < len; ++i) {
+              const c = name.charCodeAt(i);
+              flags |= c < 128 ? TOKEN_FLAGS[c] : c > 255 ? 4 : 2;
+            }
+            if (flags === 0) {
+              lowercaseName = name;
+            } else if (flags === 1) {
+              lowercaseName = name.toLowerCase();
+            } else if ((flags & 4) !== 0) {
+              webidl.converters.ByteString(name, prefix, "name");
+            } else {
+              lowercaseName = null;
+            }
+          }
+        }
+      } else {
+        name = webidl.converters.ByteString(name, prefix, "name");
+        lowercaseName = lowercaseValidHeaderName(name);
+      }
+      if (typeof value !== "string") {
+        value = webidl.converters.ByteString(value, prefix, "value");
+      }
+      const normalizedValue = headerValueNormalize(value);
+      let badValue = false;
+      if (invalidValueOrNonByteRegex.test(normalizedValue)) {
+        if (nonByteStringRegex.test(value)) {
+          webidl.converters.ByteString(value, prefix, "value");
+        }
+        badValue = true;
+      }
+      if (lowercaseName === null) {
+        throw webidl.errors.invalidArgument({
+          prefix,
+          value: name,
+          type: "header name"
+        });
+      }
+      if (badValue) {
+        throw webidl.errors.invalidArgument({
+          prefix,
+          value: normalizedValue,
+          type: "header value"
+        });
+      }
+      if (getHeadersGuard(headers) === "immutable") {
+        throw new TypeError("immutable");
+      }
+      if (isSet) {
+        getHeadersList(headers).setNormalized(name, lowercaseName, normalizedValue);
+      } else {
+        getHeadersList(headers).appendNormalized(name, lowercaseName, normalizedValue);
+      }
+    }
+    __name(mutateHeader, "mutateHeader");
     function headersListSortAndCombine(target) {
       const headersList = getHeadersList(target);
       if (!headersList) {
@@ -12743,18 +12940,17 @@ var require_headers = __commonJS({
       static {
         __name(this, "HeadersList");
       }
-      /** @type {[string, string][]|null} */
-      cookies = null;
-      sortedMap;
-      headersMap;
       constructor(init) {
         if (init instanceof _HeadersList) {
           this.headersMap = new Map(init.headersMap);
           this.sortedMap = init.sortedMap;
           this.cookies = init.cookies === null ? null : [...init.cookies];
+          this.originalNames = init.originalNames === null ? null : new Map(init.originalNames);
         } else {
           this.headersMap = new Map(init);
           this.sortedMap = null;
+          this.cookies = null;
+          this.originalNames = null;
         }
       }
       /**
@@ -12763,12 +12959,34 @@ var require_headers = __commonJS({
        * @param {boolean} isLowerCase
        */
       contains(name, isLowerCase) {
-        return this.headersMap.has(isLowerCase ? name : name.toLowerCase());
+        return this.headersMap.has(isLowerCase ? name : wellKnownHeaderNames.get(name) ?? name.toLowerCase());
       }
       clear() {
         this.headersMap.clear();
         this.sortedMap = null;
         this.cookies = null;
+        this.originalNames = null;
+      }
+      /**
+       * @param {string} name
+       * @param {string} lowercaseName
+       * @param {string} value
+       */
+      appendNormalized(name, lowercaseName, value) {
+        this.sortedMap = null;
+        const exists = this.headersMap.get(lowercaseName);
+        if (exists !== void 0) {
+          const delimiter = lowercaseName === "cookie" ? "; " : ", ";
+          this.headersMap.set(lowercaseName, `${exists}${delimiter}${value}`);
+        } else {
+          this.headersMap.set(lowercaseName, value);
+          if (name !== lowercaseName) {
+            (this.originalNames ??= /* @__PURE__ */ new Map()).set(lowercaseName, name);
+          }
+        }
+        if (lowercaseName === "set-cookie") {
+          (this.cookies ??= []).push(value);
+        }
       }
       /**
        * @see https://fetch.spec.whatwg.org/#concept-header-list-append
@@ -12777,20 +12995,24 @@ var require_headers = __commonJS({
        * @param {boolean} isLowerCase
        */
       append(name, value, isLowerCase) {
+        const lowercaseName = isLowerCase ? name : wellKnownHeaderNames.get(name) ?? name.toLowerCase();
+        this.appendNormalized(name, lowercaseName, value);
+      }
+      /**
+       * @param {string} name
+       * @param {string} lowercaseName
+       * @param {string} value
+       */
+      setNormalized(name, lowercaseName, value) {
         this.sortedMap = null;
-        const lowercaseName = isLowerCase ? name : name.toLowerCase();
-        const exists = this.headersMap.get(lowercaseName);
-        if (exists) {
-          const delimiter = lowercaseName === "cookie" ? "; " : ", ";
-          this.headersMap.set(lowercaseName, {
-            name: exists.name,
-            value: `${exists.value}${delimiter}${value}`
-          });
-        } else {
-          this.headersMap.set(lowercaseName, { name, value });
-        }
         if (lowercaseName === "set-cookie") {
-          (this.cookies ??= []).push(value);
+          this.cookies = [value];
+        }
+        this.headersMap.set(lowercaseName, value);
+        if (name !== lowercaseName) {
+          (this.originalNames ??= /* @__PURE__ */ new Map()).set(lowercaseName, name);
+        } else if (this.originalNames !== null) {
+          this.originalNames.delete(lowercaseName);
         }
       }
       /**
@@ -12800,12 +13022,8 @@ var require_headers = __commonJS({
        * @param {boolean} isLowerCase
        */
       set(name, value, isLowerCase) {
-        this.sortedMap = null;
-        const lowercaseName = isLowerCase ? name : name.toLowerCase();
-        if (lowercaseName === "set-cookie") {
-          this.cookies = [value];
-        }
-        this.headersMap.set(lowercaseName, { name, value });
+        const lowercaseName = isLowerCase ? name : wellKnownHeaderNames.get(name) ?? name.toLowerCase();
+        this.setNormalized(name, lowercaseName, value);
       }
       /**
        * @see https://fetch.spec.whatwg.org/#concept-header-list-delete
@@ -12814,11 +13032,14 @@ var require_headers = __commonJS({
        */
       delete(name, isLowerCase) {
         this.sortedMap = null;
-        if (!isLowerCase) name = name.toLowerCase();
+        if (!isLowerCase) name = wellKnownHeaderNames.get(name) ?? name.toLowerCase();
         if (name === "set-cookie") {
           this.cookies = null;
         }
         this.headersMap.delete(name);
+        if (this.originalNames !== null) {
+          this.originalNames.delete(name);
+        }
       }
       /**
        * @see https://fetch.spec.whatwg.org/#concept-header-list-get
@@ -12827,29 +13048,46 @@ var require_headers = __commonJS({
        * @returns {string | null}
        */
       get(name, isLowerCase) {
-        return this.headersMap.get(isLowerCase ? name : name.toLowerCase())?.value ?? null;
+        return this.headersMap.get(isLowerCase ? name : wellKnownHeaderNames.get(name) ?? name.toLowerCase()) ?? null;
       }
-      *[Symbol.iterator]() {
-        for (const { 0: name, 1: { value } } of this.headersMap) {
-          yield [name, value];
-        }
+      [Symbol.iterator]() {
+        return this.headersMap[Symbol.iterator]();
       }
       get entries() {
         const headers = {};
         if (this.headersMap.size !== 0) {
-          for (const { name, value } of this.headersMap.values()) {
-            setHeader(headers, name, value);
+          const originalNames = this.originalNames;
+          if (originalNames === null || originalNames.size === 0) {
+            for (const [name, value] of this.headersMap) {
+              setHeader(headers, name, value);
+            }
+          } else {
+            for (const [lowerName, value] of this.headersMap) {
+              setHeader(headers, originalNames.get(lowerName) ?? lowerName, value);
+            }
           }
         }
         return headers;
       }
-      rawValues() {
-        return this.headersMap.values();
+      *rawValues() {
+        const originalNames = this.originalNames;
+        if (originalNames === null || originalNames.size === 0) {
+          for (const [name, value] of this.headersMap) {
+            yield { name, value };
+          }
+        } else {
+          for (const [lowerName, value] of this.headersMap) {
+            yield { name: originalNames.get(lowerName) ?? lowerName, value };
+          }
+        }
       }
       get entriesList() {
         const headers = [];
         if (this.headersMap.size !== 0) {
-          for (const { 0: lowerName, 1: { name, value } } of this.headersMap) {
+          const originalNames = this.originalNames;
+          const hasOriginalNames = originalNames !== null && originalNames.size !== 0;
+          for (const [lowerName, value] of this.headersMap) {
+            const name = hasOriginalNames ? originalNames.get(lowerName) ?? lowerName : lowerName;
             if (lowerName === "set-cookie") {
               for (const cookie of this.cookies) {
                 headers.push([name, cookie]);
@@ -12871,11 +13109,10 @@ var require_headers = __commonJS({
           }
           const iterator = this.headersMap[Symbol.iterator]();
           const firstValue = iterator.next().value;
-          array[0] = [firstValue[0], firstValue[1].value];
-          assert(firstValue[1].value !== null);
-          for (let i = 1, j = 0, right = 0, left = 0, pivot = 0, x, value; i < size; ++i) {
-            value = iterator.next().value;
-            x = array[i] = [value[0], value[1].value];
+          array[0] = firstValue;
+          assert(firstValue[1] !== null);
+          for (let i = 1, j = 0, right = 0, left = 0, pivot = 0, x; i < size; ++i) {
+            x = array[i] = iterator.next().value;
             assert(x[1] !== null);
             left = 0;
             right = i;
@@ -12901,9 +13138,9 @@ var require_headers = __commonJS({
           return array;
         } else {
           let i = 0;
-          for (const { 0: name, 1: { value } } of this.headersMap) {
-            array[i++] = [name, value];
-            assert(value !== null);
+          for (const pair of this.headersMap) {
+            array[i++] = pair;
+            assert(pair[1] !== null);
           }
           return array.sort(compareHeaderName);
         }
@@ -12913,6 +13150,23 @@ var require_headers = __commonJS({
     var setHeadersGuard;
     var getHeadersList;
     var setHeadersList;
+    function initHeaders(headers, init) {
+      if (webidl.is.Headers(init) && !util.types.isProxy(init)) {
+        const iterator = Reflect.get(init, Symbol.iterator);
+        if (iterator === Headers.prototype.entries) {
+          setHeadersList(headers, new HeadersList(getHeadersList(init)));
+          return;
+        }
+        setHeadersList(headers, new HeadersList());
+        const converted = typeof iterator === "function" ? webidl.converters["sequence<sequence<ByteString>>"](init, "Headers constructor", "init", iterator.bind(init)) : webidl.converters["record<ByteString, ByteString>"](init, "Headers constructor", "init");
+        fill(headers, converted);
+        return;
+      }
+      setHeadersList(headers, new HeadersList());
+      init = webidl.converters.HeadersInit(init, "Headers constructor", "init");
+      fill(headers, init);
+    }
+    __name(initHeaders, "initHeaders");
     var Headers = class {
       static {
         __name(this, "Headers");
@@ -12931,98 +13185,49 @@ var require_headers = __commonJS({
         if (init === kConstruct) {
           return;
         }
-        this.#headersList = new HeadersList();
         this.#guard = "none";
         if (init !== void 0) {
-          init = webidl.converters.HeadersInit(init, "Headers constructor", "init");
-          fill(this, init);
+          initHeaders(this, init);
+        } else {
+          this.#headersList = new HeadersList();
         }
       }
       // https://fetch.spec.whatwg.org/#dom-headers-append
       append(name, value) {
         webidl.brandCheck(this, webidl.is.Headers);
         webidl.argumentLengthCheck(arguments, 2, "Headers.append");
-        const prefix = "Headers.append";
-        name = webidl.converters.ByteString(name, prefix, "name");
-        value = webidl.converters.ByteString(value, prefix, "value");
-        return appendHeader(this, name, value);
+        mutateHeader(this, name, value, false, "Headers.append");
       }
       // https://fetch.spec.whatwg.org/#dom-headers-delete
       delete(name) {
         webidl.brandCheck(this, webidl.is.Headers);
         webidl.argumentLengthCheck(arguments, 1, "Headers.delete");
-        const prefix = "Headers.delete";
-        name = webidl.converters.ByteString(name, prefix, "name");
-        if (!isValidHeaderName(name)) {
-          throw webidl.errors.invalidArgument({
-            prefix: "Headers.delete",
-            value: name,
-            type: "header name"
-          });
-        }
+        const lowercaseName = convertAndLowercaseHeaderName(name, "Headers.delete");
         if (this.#guard === "immutable") {
           throw new TypeError("immutable");
         }
-        if (!this.#headersList.contains(name, false)) {
+        if (!this.#headersList.contains(lowercaseName, true)) {
           return;
         }
-        this.#headersList.delete(name, false);
+        this.#headersList.delete(lowercaseName, true);
       }
       // https://fetch.spec.whatwg.org/#dom-headers-get
       get(name) {
         webidl.brandCheck(this, webidl.is.Headers);
         webidl.argumentLengthCheck(arguments, 1, "Headers.get");
-        const prefix = "Headers.get";
-        name = webidl.converters.ByteString(name, prefix, "name");
-        if (!isValidHeaderName(name)) {
-          throw webidl.errors.invalidArgument({
-            prefix,
-            value: name,
-            type: "header name"
-          });
-        }
-        return this.#headersList.get(name, false);
+        return this.#headersList.get(convertAndLowercaseHeaderName(name, "Headers.get"), true);
       }
       // https://fetch.spec.whatwg.org/#dom-headers-has
       has(name) {
         webidl.brandCheck(this, webidl.is.Headers);
         webidl.argumentLengthCheck(arguments, 1, "Headers.has");
-        const prefix = "Headers.has";
-        name = webidl.converters.ByteString(name, prefix, "name");
-        if (!isValidHeaderName(name)) {
-          throw webidl.errors.invalidArgument({
-            prefix,
-            value: name,
-            type: "header name"
-          });
-        }
-        return this.#headersList.contains(name, false);
+        return this.#headersList.contains(convertAndLowercaseHeaderName(name, "Headers.has"), true);
       }
       // https://fetch.spec.whatwg.org/#dom-headers-set
       set(name, value) {
         webidl.brandCheck(this, webidl.is.Headers);
         webidl.argumentLengthCheck(arguments, 2, "Headers.set");
-        const prefix = "Headers.set";
-        name = webidl.converters.ByteString(name, prefix, "name");
-        value = webidl.converters.ByteString(value, prefix, "value");
-        value = headerValueNormalize(value);
-        if (!isValidHeaderName(name)) {
-          throw webidl.errors.invalidArgument({
-            prefix,
-            value: name,
-            type: "header name"
-          });
-        } else if (!isValidHeaderValue(value)) {
-          throw webidl.errors.invalidArgument({
-            prefix,
-            value,
-            type: "header value"
-          });
-        }
-        if (this.#guard === "immutable") {
-          throw new TypeError("immutable");
-        }
-        this.#headersList.set(name, value, false);
+        mutateHeader(this, name, value, true, "Headers.set");
       }
       // https://fetch.spec.whatwg.org/#dom-headers-getsetcookie
       getSetCookie() {
@@ -13070,14 +13275,16 @@ var require_headers = __commonJS({
     webidl.converters.HeadersInit = function(V, prefix, argument) {
       if (webidl.util.Type(V) === webidl.util.Types.OBJECT) {
         const iterator = Reflect.get(V, Symbol.iterator);
-        if (!util.types.isProxy(V) && iterator === Headers.prototype.entries) {
-          try {
-            return getHeadersList(V).entriesList;
-          } catch {
-          }
+        if (webidl.is.Headers(V) && !util.types.isProxy(V) && iterator === Headers.prototype.entries) {
+          return getHeadersList(V).entriesList;
         }
         if (typeof iterator === "function") {
-          return webidl.converters["sequence<sequence<ByteString>>"](V, prefix, argument, iterator.bind(V));
+          return webidl.converters["sequence<sequence<ByteString>>"](
+            V,
+            prefix,
+            argument,
+            Array.isArray(V) && !util.types.isProxy(V) && iterator === ArrayPrototypeSymbolIterator ? ArrayPrototypeSymbolIterator : iterator.bind(V)
+          );
         }
         return webidl.converters["record<ByteString, ByteString>"](V, prefix, argument);
       }
@@ -13126,7 +13333,6 @@ var require_response = __commonJS({
     var { kConstruct } = require_symbols();
     var assert = require("node:assert");
     var { isomorphicEncode, serializeJavascriptValueToJSONString } = require_infra();
-    var textEncoder = new TextEncoder("utf-8");
     var getResponseHeaders;
     var setResponseHeaders;
     var getResponseState;
@@ -13147,8 +13353,9 @@ var require_response = __commonJS({
       static json(data, init = void 0) {
         webidl.argumentLengthCheck(arguments, 1, "Response.json");
         init = webidl.converters.ResponseInit(init);
-        const bytes = textEncoder.encode(
-          serializeJavascriptValueToJSONString(data)
+        const bytes = Buffer.from(
+          serializeJavascriptValueToJSONString(data),
+          "utf8"
         );
         const body = extractBody(bytes);
         const responseObject = fromInnerResponse(makeResponse({}), "response");
